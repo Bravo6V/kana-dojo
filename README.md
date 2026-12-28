@@ -2,6 +2,8 @@
 
 一个面向 iPhone 的日语假名学习 PWA：离线可用、带发音，用多种题型和艾宾浩斯复习把五十音练成条件反射。
 
+**在线使用：<https://bravo6v.github.io/kana-dojo/>**
+
 ![iPhone preview](screenshot-iphone.png)
 
 ## 直接使用（iPhone）
