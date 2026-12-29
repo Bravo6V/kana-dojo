@@ -4744,9 +4744,9 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
     },
     learn: {
       title: "学习模式",
-      desc: "先认识一次，再依次通过看字选音、听音选字、听词选义；三项都答对才算学会，随后进入复习。",
+      desc: "一组 3–10 个：先整组逐个认识，再整组看字选音、整组听音选字、整组听词选义；答错排到组尾重练，整组全过才进入复习。",
       icon: "book",
-      meta: "四步学习",
+      meta: "整组学习",
     },
     mistakes: {
       title: "错题重练",
@@ -4830,6 +4830,7 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
       lifetime: { answered: 0, correct: 0, sessions: 0, bestCombo: 0 },
       streak: { count: 0, lastDate: null },
       achievements: [],
+      learningBatch: null,
       settings: { theme: "light", rate: 1, autoPlay: true, sfx: true },
       createdAt: now(),
     };
@@ -4877,6 +4878,30 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
     }
     const learnedIds = new Set(Object.entries(s.items).filter(([, p]) => p.learned).map(([id]) => id));
     s.mistakes = s.mistakes.filter((id) => learnedIds.has(id));
+    s.learningBatch = null;
+    const rawBatch = raw && raw.learningBatch;
+    if (rawBatch && Array.isArray(rawBatch.itemIds)) {
+      const ids = rawBatch.itemIds.filter((id) => BY_ID.has(id) && !learnedIds.has(id));
+      if (ids.length) {
+        const idSet = new Set(ids);
+        let queue = Array.isArray(rawBatch.queue) ? rawBatch.queue.filter((id) => idSet.has(id)) : [];
+        if (!queue.length) queue = ids.slice();
+        s.learningBatch = {
+          itemIds: ids,
+          phase: clamp(Number(rawBatch.phase) || 0, 0, 3),
+          queue,
+          startedAt: Number(rawBatch.startedAt) || now(),
+          config: rawBatch.config && typeof rawBatch.config === "object"
+            ? {
+                mode: "learn",
+                script: ["all", "hira", "kata"].includes(rawBatch.config.script) ? rawBatch.config.script : "all",
+                group: ["all", "base", "daku", "yoon"].includes(rawBatch.config.group) ? rawBatch.config.group : "all",
+                count: clamp(Number(rawBatch.config.count) || ids.length, 1, 10),
+              }
+            : { mode: "learn", script: "all", group: "all", count: ids.length },
+        };
+      }
+    }
     if (s.daily.date !== dateKey()) s.daily = { date: dateKey(), answered: 0, correct: 0, newLearned: 0, reviewed: 0 };
     s.daily.newLearned = Number(s.daily.newLearned) || 0;
     s.daily.reviewed = Number(s.daily.reviewed) || 0;
@@ -5080,37 +5105,13 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
   function recordLearningAttempt(item, correct, type, combo = 0) {
     const at = now();
     const p = ensureItem(item.id);
-    const prevStage = clamp(Number(p.learningStage) || 0, 0, 3);
     const prevLevel = p.mastery || 0;
-    let completed = false;
-    let advanced = false;
 
     ensureDaily();
     p.seen = true;
     p.lastSeen = at;
-
-    if (correct) {
-      p.correct = (p.correct || 0) + 1;
-      if (p.learningStage >= 1 && p.learningStage <= 3) {
-        if (p.learningStage < 3) {
-          p.learningStage += 1;
-          advanced = true;
-        } else {
-          // intro → visual → listening → word meaning all passed
-          p.learningStage = 4;
-          p.learned = true;
-          p.mastery = 1;
-          p.dueAt = at + INTERVALS[1];
-          completed = true;
-          advanced = true;
-          state.mistakes = state.mistakes.filter((id) => id !== item.id);
-          state.daily.newLearned = (state.daily.newLearned || 0) + 1;
-        }
-      }
-    } else {
-      p.wrong = (p.wrong || 0) + 1;
-      // The stage does not advance. A partial kana is not put into SRS yet.
-    }
+    if (correct) p.correct = (p.correct || 0) + 1;
+    else p.wrong = (p.wrong || 0) + 1;
 
     state.lifetime.answered = (state.lifetime.answered || 0) + 1;
     if (correct) state.lifetime.correct = (state.lifetime.correct || 0) + 1;
@@ -5127,14 +5128,10 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
     const newAchievements = checkAchievements(true);
     return {
       correct,
-      completed,
-      advanced,
-      prevStage,
-      newStage: p.learningStage,
+      prevLevel,
       newLevel: p.mastery,
       dueAt: p.dueAt,
       learned: p.learned,
-      prevLevel,
       newAchievements,
     };
   }
@@ -5388,25 +5385,101 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
 
   function buildLearnCurrent() {
     const quiz = ui.quiz;
-    const item = quiz.queue[quiz.index];
-    const p = ensureItem(item.id);
-    if (!p.learningStage) {
-      quiz.current = { type: "learn-intro", kind: "learn", item, answered: false, result: null };
+    const batch = state.learningBatch;
+    if (!batch || !batch.queue.length) {
+      quiz.current = null;
+      return;
+    }
+    const item = BY_ID.get(batch.queue[0]);
+    if (batch.phase === 0) {
+      quiz.current = { type: "learn-intro", kind: "learn", item, answered: false, result: null, phase: 0 };
       quiz.needsAudio = true;
       return;
     }
-    const stage = clamp(p.learningStage, 1, 3);
+    const stage = clamp(batch.phase, 1, 3);
     const type = learningStageType(stage);
     quiz.current = buildQuestion(item, type);
     quiz.current.kind = "learn";
     quiz.current.stage = stage;
+    quiz.current.phase = stage;
     quiz.needsAudio = ["listening", "wordAudio"].includes(type);
+  }
+
+  function createLearningBatch(items, config) {
+    const ids = items.map((it) => it.id);
+    for (const id of ids) {
+      const p = ensureItem(id);
+      p.seen = true;
+      p.learned = false;
+      p.learningStage = 0;
+      p.mastery = 0;
+      p.dueAt = 0;
+    }
+    state.learningBatch = {
+      itemIds: ids,
+      phase: 0,
+      queue: ids.slice(),
+      startedAt: now(),
+      config: { mode: "learn", script: config.script, group: config.group, count: config.count },
+    };
+    saveState();
+  }
+
+  function applyLearningPhase(phase) {
+    const batch = state.learningBatch;
+    if (!batch) return;
+    batch.phase = phase;
+    batch.queue = batch.itemIds.slice();
+    for (const id of batch.itemIds) {
+      const p = ensureItem(id);
+      if (!p.learned) p.learningStage = phase;
+    }
+    saveState();
+  }
+
+  function completeLearningBatch() {
+    const batch = state.learningBatch;
+    if (!batch) return 0;
+    const at = now();
+    const dueAt = at + INTERVALS[1];
+    for (const id of batch.itemIds) {
+      const p = ensureItem(id);
+      p.seen = true;
+      p.learned = true;
+      p.learningStage = 4;
+      p.mastery = 1;
+      p.dueAt = dueAt;
+    }
+    state.mistakes = state.mistakes.filter((id) => !batch.itemIds.includes(id));
+    const count = batch.itemIds.length;
+    state.daily.newLearned = (state.daily.newLearned || 0) + count;
+    state.learningBatch = null;
+    saveState();
+    checkAchievements(true);
+    return count;
   }
 
   function startSession(mode, opts = {}) {
     const script = opts.script || "all";
     const group = opts.group || "all";
-    const count = Number(opts.count) || 10;
+    const count = Number(opts.count) || (mode === "learn" ? 5 : 10);
+
+    if (mode === "learn" && state.learningBatch) {
+      const batch = state.learningBatch;
+      const items = batch.itemIds.map((id) => BY_ID.get(id));
+      initAudioCtx();
+      ui.quiz = {
+        mode, pipeline: true, config: batch.config || { mode: "learn", script, group, count },
+        queue: items, index: 0, correct: 0, wrong: 0,
+        combo: 0, maxCombo: 0, learnedCount: 0,
+        wrongIds: [], current: null, finished: false, needsAudio: true, startedAt: now(),
+      };
+      buildLearnCurrent();
+      syncOverflow();
+      renderQuiz();
+      return;
+    }
+
     const scope = { script, group };
     const items = pickQueue(mode, scope, count);
     if (!items.length) {
@@ -5421,6 +5494,7 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
     initAudioCtx();
     const config = { mode, script, group, count };
     if (mode === "learn") {
+      createLearningBatch(items, config);
       ui.quiz = {
         mode, pipeline: true, config, queue: items, index: 0, correct: 0, wrong: 0,
         combo: 0, maxCombo: 0, learnedCount: 0,
@@ -5477,16 +5551,10 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
   function nextLearnStep() {
     const quiz = ui.quiz;
     if (!quiz || quiz.mode !== "learn" || !quiz.current || !quiz.current.answered || !quiz.current.result) return;
-    const result = quiz.current.result;
-    if (result.completed) {
-      if (quiz.index + 1 >= quiz.queue.length) {
-        finishQuiz();
-        return;
-      }
-      quiz.index += 1;
+    if (quiz.current.result.groupCompleted || !state.learningBatch) {
+      finishQuiz();
+      return;
     }
-    // A wrong answer stays on the same stage; a correct non-final answer is
-    // already advanced in state.items[id].learningStage.
     buildLearnCurrent();
     renderQuiz();
   }
@@ -5513,8 +5581,35 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
       vibrate(18);
     }
     if (quiz.mode === "learn") {
-      q.result = recordLearningAttempt(q.item, correct, q.type, quiz.combo);
-      if (q.result.completed) quiz.learnedCount = (quiz.learnedCount || 0) + 1;
+      const result = recordLearningAttempt(q.item, correct, q.type, quiz.combo);
+      const batch = state.learningBatch;
+      if (batch) {
+        const id = q.item.id;
+        if (correct) {
+          const idx = batch.queue.indexOf(id);
+          if (idx >= 0) batch.queue.splice(idx, 1);
+          if (!batch.queue.length) {
+            if (batch.phase < 3) {
+              const nextPhase = batch.phase + 1;
+              result.phaseCompleted = true;
+              result.nextPhase = nextPhase;
+              applyLearningPhase(nextPhase);
+            } else {
+              result.groupCompleted = true;
+              quiz.learnedCount = completeLearningBatch();
+            }
+          } else {
+            saveState();
+          }
+        } else {
+          const idx = batch.queue.indexOf(id);
+          if (idx >= 0) batch.queue.splice(idx, 1);
+          batch.queue.push(id);
+          result.requeued = true;
+          saveState();
+        }
+      }
+      q.result = result;
     } else {
       q.result = recordAnswer(q.item, correct, q.type, quiz.combo);
     }
@@ -5527,7 +5622,17 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
   function learnBegin() {
     const quiz = ui.quiz;
     if (!quiz || quiz.mode !== "learn" || !quiz.current || quiz.current.type !== "learn-intro") return;
-    introduceForLearning(quiz.current.item);
+    const batch = state.learningBatch;
+    if (!batch) return;
+    const id = batch.queue[0];
+    const p = ensureItem(id);
+    p.seen = true;
+    batch.queue.shift();
+    if (!batch.queue.length) {
+      applyLearningPhase(1);
+    } else {
+      saveState();
+    }
     buildLearnCurrent();
     renderQuiz();
   }
@@ -5662,9 +5767,9 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
       <div class="hero-copy">
         <div class="eyebrow">KANA DOJO / 今日学习</div>
         <h1 class="hero-title">把假名，练成<br><em>条件反射。</em></h1>
-        <p class="hero-text">先认识一次，再连过看字选音、听音选字、听词选义三关；三关都答对才算学会，随后进入艾宾浩斯复习。</p>
+        <p class="hero-text">一组 3–10 个假名，先整组认识一遍，再整组过看字选音、听音选字、听词选义；答错排到组尾重练，整组全过才算学会并进入复习。</p>
         <div class="hero-actions">
-          <button class="btn btn-primary" type="button" data-action="start-daily">${unlearnedAll ? "开始学习新假名" : "开始智能练习"} ${icon("arrow-right")}</button>
+          <button class="btn btn-primary" type="button" data-action="start-daily">${state.learningBatch ? "继续学习这一组" : unlearnedAll ? "开始学习新假名" : "开始智能练习"} ${icon("arrow-right")}</button>
           <button class="btn btn-ghost" type="button" data-action="start-review" ${due ? "" : "disabled"}>复习到期 ${due} 张</button>
         </div>
       </div>
@@ -5729,7 +5834,7 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
         <div class="task-list">
           <div class="task-row">
             <div class="task-check ${newLearned >= NEW_GOAL ? "done" : ""}">${newLearned >= NEW_GOAL ? icon("check") : ""}</div>
-            <div class="task-info"><div class="task-name">学会新假名</div><div class="task-desc">先认识，再通过看字、听音、听词三关；三项全对才算学会。</div><div class="task-progress"><i style="width:${clamp(newLearned / NEW_GOAL, 0, 1) * 100}%"></i></div></div>
+            <div class="task-info"><div class="task-name">学会新假名</div><div class="task-desc">一组一起认识，整组过完三个检查板块；整组都通过才算学会。</div><div class="task-progress"><i style="width:${clamp(newLearned / NEW_GOAL, 0, 1) * 100}%"></i></div></div>
             <div class="task-count">${newLearned} / ${NEW_GOAL}</div>
           </div>
           <div class="task-row">
@@ -5743,7 +5848,7 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
             <div class="task-count">${dailyAnswered} / ${DAILY_GOAL}</div>
           </div>
         </div>
-        <div class="plan-note">学习模式：认识一次 → 看字选音 → 听音选字 → 听词选义；每一小关都要答对，三项全过才算学会，并在 5 分钟后进入复习。复习到期答对升 1 级，答错退 2 级；提前加练不跳级。</div>
+        <div class="plan-note">学习模式按组推进：整组先逐个认识，再整组看字选音 → 整组听音选字 → 整组听词选义。每做完一题，答错的排到本板块末尾重练；整组三个板块都通过，才一起学会并进入 5 分钟后的复习。</div>
       </section>
     </div>
 
@@ -5831,6 +5936,9 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
   }
 
   function previewCountFor(mode, scope) {
+    if (mode === "learn" && state.learningBatch) {
+      return state.learningBatch.queue.length || state.learningBatch.itemIds.length;
+    }
     return modeEligible(mode, scope).length;
   }
 
@@ -5838,8 +5946,12 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
     const p = ui.practice;
     const eligible = previewCountFor(p.mode, p);
     const n = Math.min(p.count, eligible);
+    if (p.mode === "learn" && state.learningBatch) {
+      const b = state.learningBatch;
+      return `继续上一组 · 共 ${b.itemIds.length} 个假名 · 当前「${learningStageLabel(b.phase)}」 · 还剩 ${b.queue.length} 个`;
+    }
     if (p.mode === "learn") {
-      return n ? `学习模式 · 将学习 <strong>${n}</strong> 个新假名，每个通过 3 项检查` : "这个范围的新假名已经全部学会";
+      return n ? `学习模式 · 一组 <strong>${n}</strong> 个新假名 · 整组按 4 个板块推进` : "这个范围的新假名已经全部学会";
     }
     if (p.mode === "wordAudio") return n ? `听词选义 · 已学会例词 · 将练习 <strong>${n}</strong> 张` : "还没有学会的例词可练";
     if (p.mode === "review") return n ? `到期复习 · 将复习 <strong>${n}</strong> 张` : "现在没有到期的复习";
@@ -5865,7 +5977,15 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
       if (mode === "visual") meta = `已学会 ${learnedTotal} 个`;
       if (mode === "listening") meta = `已学会 ${learnedTotal} 个`;
       if (mode === "wordAudio") { meta = `已学会 ${learnedWordCount} 个例词`; badge = `${learnedWordCount} 词例`; }
-      if (mode === "learn") { meta = `待学习 ${unlearnedTotal} 个`; badge = "新学"; }
+      if (mode === "learn") {
+        if (state.learningBatch) {
+          meta = `进行中 · ${learningStageLabel(state.learningBatch.phase)} · 剩 ${state.learningBatch.queue.length} 个`;
+          badge = "继续";
+        } else {
+          meta = `待学习 ${unlearnedTotal} 个 · 每组 3/5/10 个`;
+          badge = "新学";
+        }
+      }
       if (mode === "mistakes") { meta = mistakes ? `${mistakes} 张错题` : "还没有错题"; badge = mistakes ? `${mistakes} 张` : "空"; extraClass = mistakes ? "alert-mode" : "muted-mode"; }
       return `<button class="mode-card ${p.mode === mode ? "active" : ""} ${extraClass}" type="button" data-action="select-mode" data-mode="${mode}" aria-pressed="${p.mode === mode}">
         <span class="mode-top"><span class="mode-icon">${icon(info.icon)}</span>${badge ? `<span class="mode-badge ${["推荐", "新学"].includes(badge) ? "" : "gray"}">${badge}</span>` : ""}</span>
@@ -5878,13 +5998,15 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
     const scriptSeg = ["all", "hira", "kata"].map((v) => `<button type="button" class="${p.script === v ? "active" : ""}" data-action="practice-script" data-value="${v}">${SCRIPT_LABEL[v]}</button>`).join("");
     const groupOptions = ["all", "base", "daku", "yoon"];
     const groupSeg = groupOptions.map((v) => `<button type="button" class="${p.group === v ? "active" : ""}" data-action="practice-group" data-value="${v}">${GROUP_LABEL[v]}</button>`).join("");
-    const countOptions = p.mode === "learn" ? [5, 10] : [10, 20];
+    const countOptions = p.mode === "learn" ? [3, 5, 10] : [10, 20];
     const countSeg = countOptions.map((v) => `<button type="button" class="${p.count === v ? "active" : ""}" data-action="practice-count" data-value="${v}">${v} ${p.mode === "learn" ? "个" : "题"}</button>`).join("");
     const eligible = previewCountFor(p.mode, p);
     const canStart = eligible > 0;
     const startLabels = {
       smart: "开始智能练习", review: "开始到期复习", visual: "开始看字选音",
-      listening: "开始听音选字", wordAudio: "开始听词选义", learn: "开始学习模式", mistakes: "开始错题重练",
+      listening: "开始听音选字", wordAudio: "开始听词选义",
+      learn: state.learningBatch ? "继续学习模式" : "开始学习模式",
+      mistakes: "开始错题重练",
     };
     const hint = p.mode === "wordAudio"
       ? "听已学会假名的例词发音，选出中文意思；全部 208 个假名都有例词。"
@@ -5895,7 +6017,7 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
           : p.mode === "mistakes"
             ? "只出现错题本里的已学会假名；答对一次后会自动移出错题本。"
             : p.mode === "learn"
-              ? "先认识一次，再依次通过看字选音、听音选字、听词选义；当前小关答错就重试，三项全对才算学会并进入复习。"
+              ? "整组先逐个认识，然后整组看字选音、整组听音选字、整组听词选义；每做完一题，答错的排到本板块末尾重练，整组都通过才算学会并进入复习。"
               : "每道题都从当前范围随机抽，只使用已经学会的假名，优先照顾掌握度较低的假名。";
 
     return `
@@ -6120,16 +6242,45 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
   }
 
   function quizTopHTML(quiz, closeLabel = "退出练习") {
-    const total = quiz.queue.length || 1;
-    const index = Math.min(quiz.index + 1, quiz.queue.length || 1);
-    const pct = quiz.finished ? 100 : Math.round((index / total) * 100);
-    const score = quiz.mode === "learn"
-      ? `<strong>${quiz.learnedCount || 0}</strong> 学会`
-      : `<strong>${quiz.correct}</strong> 对`;
+    let pct = 100;
+    let countLabel = "完成";
+    let score = "";
+
+    if (quiz.mode === "learn") {
+      const batch = state.learningBatch;
+      const groupSize = (batch && batch.itemIds.length) || quiz.queue.length || 1;
+      if (quiz.finished) {
+        pct = 100;
+        countLabel = "完成";
+        score = `<strong>${quiz.learnedCount || 0}</strong> 学会`;
+      } else if (batch) {
+        const passedInPhase = groupSize - batch.queue.length;
+        const done = batch.phase * groupSize + passedInPhase;
+        pct = Math.round((done / (groupSize * 4)) * 100);
+        if (batch.phase === 0) {
+          countLabel = `认识 ${Math.min(passedInPhase + 1, groupSize)} / ${groupSize}`;
+          score = `<strong>${passedInPhase}</strong> 已完成`;
+        } else {
+          countLabel = `${learningStageLabel(batch.phase)} · 剩 ${batch.queue.length} 个`;
+          score = `<strong>${passedInPhase}</strong> / ${groupSize} 已过`;
+        }
+      } else {
+        pct = 100;
+        countLabel = "整组通过";
+        score = `<strong>${quiz.learnedCount || groupSize}</strong> 学会`;
+      }
+    } else {
+      const total = quiz.queue.length || 1;
+      const index = Math.min(quiz.index + 1, quiz.queue.length || 1);
+      pct = quiz.finished ? 100 : Math.round((index / total) * 100);
+      countLabel = quiz.finished ? "完成" : `${index} / ${total}`;
+      score = `<strong>${quiz.correct}</strong> 对`;
+    }
+
     return `<div class="quiz-top">
       <button class="quiz-close" type="button" data-action="close-quiz" aria-label="${closeLabel}">${icon("close")}</button>
       <div class="quiz-progress"><i style="width:${pct}%"></i></div>
-      <div class="quiz-count">${quiz.finished ? "完成" : `${index} / ${total}`}</div>
+      <div class="quiz-count">${countLabel}</div>
       <div class="quiz-score">${score}</div>
     </div>`;
   }
@@ -6212,21 +6363,25 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
     const q = quiz.current;
     const item = q.item;
     const key = kanaKey(item);
+    const batch = state.learningBatch;
+    const groupSize = batch ? batch.itemIds.length : 1;
+    const currentNo = batch ? groupSize - batch.queue.length + 1 : 1;
+    const lastIntro = !batch || batch.queue.length <= 1;
     return `<div class="quiz-overlay" role="dialog" aria-modal="true" aria-label="认识新假名">
       <div class="quiz-shell">
         ${quizTopHTML(quiz)}
         <div class="quiz-stage">
           <div class="learn-card">
-            <div class="question-meta"><span class="pill red">学习模式 · 先认识</span><span class="combo dim">${esc(item.scriptLabel)} · ${esc(item.groupLabel)}</span></div>
+            <div class="question-meta"><span class="pill red">学习模式 · 先认识 ${currentNo}/${groupSize}</span><span class="combo dim">${esc(item.scriptLabel)} · ${esc(item.groupLabel)}</span></div>
             <div class="learn-front">
               <div class="learn-kana">${esc(item.char)}</div>
-              <div class="learn-sub">先听一遍、看一遍，记住它的样子和声音。</div>
+              <div class="learn-sub">先听一遍、看一遍，记住它的样子和声音。整组认识完再开始检查。</div>
               <div class="learn-answer">${esc(item.romaji)} <span class="pill">${esc(item.rowLabel)}</span></div>
               <div class="learn-example">${esc(item.example)}<small>${esc(item.meaning || "")}</small></div>
               ${item.note ? `<div class="learn-note">${esc(item.note)}</div>` : ""}
               <div class="learn-actions">
                 <button class="btn btn-soft" type="button" data-action="replay-audio" data-audio-key="${key}">${icon("volume")} 听发音</button>
-                <button class="btn btn-primary" type="button" data-action="learn-begin">开始检查 ${icon("arrow-right")}</button>
+                <button class="btn btn-primary" type="button" data-action="learn-begin">${lastIntro ? "开始看字选音" : "下一个"} ${icon("arrow-right")}</button>
               </div>
             </div>
           </div>
@@ -6238,8 +6393,10 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
   function learnQuestionHTML(quiz) {
     const q = quiz.current;
     const item = q.item;
-    const lastItem = quiz.index + 1 >= quiz.queue.length;
-    const combo = quiz.combo >= 2 ? `<span class="combo">连击 ×${quiz.combo}</span>` : `<span class="combo dim">三项都过才算学会</span>`;
+    const batch = state.learningBatch;
+    const groupSize = quiz.queue.length || 1;
+    const passed = batch ? groupSize - batch.queue.length : groupSize;
+    const combo = quiz.combo >= 2 ? `<span class="combo">连击 ×${quiz.combo}</span>` : `<span class="combo dim">整组 ${groupSize} 个</span>`;
     let feedback = "";
     let next = "";
     if (q.answered && q.result) {
@@ -6247,15 +6404,18 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
       const ok = r.correct;
       let title;
       let physics;
-      if (ok && r.completed) {
-        title = "三项都通过了，已进入复习";
-        physics = `<span class="pill">Lv.1 初识</span><span class="review-next">${icon("clock")} 下次复习 ${nextReviewText(r.dueAt)}</span>`;
+      if (ok && r.groupCompleted) {
+        title = "整组都通过了，全部进入复习";
+        physics = `<span class="pill">Lv.1 初识</span><span class="review-next">${icon("clock")} 整组下次复习约 5 分钟后</span>`;
+      } else if (ok && r.phaseCompleted) {
+        title = `「${learningStageLabel(q.stage)}」整组通过，进入下一板块`;
+        physics = `<span class="pill">下一板块：${learningStageLabel(r.nextPhase)}</span><span class="review-next">还剩 ${4 - r.nextPhase} 个板块要过</span>`;
       } else if (ok) {
-        title = "答对了，继续下一项";
-        physics = `<span class="pill">已通过 ${q.stage} / 3 项</span><span class="review-next">下一项：${learningStageLabel(q.stage + 1)}</span>`;
+        title = "答对了，继续";
+        physics = `<span class="pill">本板块已过 ${passed} / ${groupSize}</span><span class="review-next">${batch ? `本板块还剩 ${batch.queue.length} 个` : ""}</span>`;
       } else {
-        title = "这一项还不对，再来一次";
-        physics = `<span class="pill red">尚未通过</span><span class="review-next">答对后才进入下一项</span>`;
+        title = "答错了，已经放到这一组最后";
+        physics = `<span class="pill red">本板块已过 ${passed} / ${groupSize}</span><span class="review-next">还剩 ${batch ? batch.queue.length : 1} 个，稍后重练</span>`;
       }
       feedback = `<div class="feedback ${ok ? "ok" : "bad"}">
         <span class="feedback-icon">${icon(ok ? "check" : "x")}</span>
@@ -6266,10 +6426,18 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
         </div>
       </div>`;
       let label;
-      let btnIcon;
-      if (!ok) { label = "再试一次"; btnIcon = icon("rotate"); }
-      else if (!r.completed) { label = `继续：${learningStageLabel(q.stage + 1)}`; btnIcon = icon("arrow-right"); }
-      else { label = lastItem ? "查看学习结果" : "下一个假名"; btnIcon = icon("arrow-right"); }
+      let btnIcon = icon("arrow-right");
+      if (!ok) {
+        const onlyOne = batch && batch.queue.length === 1;
+        label = onlyOne ? "再试一次" : "继续";
+        btnIcon = onlyOne ? icon("rotate") : icon("arrow-right");
+      } else if (r.groupCompleted) {
+        label = "查看学习结果";
+      } else if (r.phaseCompleted) {
+        label = `进入${learningStageLabel(r.nextPhase)}`;
+      } else {
+        label = "下一个";
+      }
       next = `<div class="quiz-actions"><span class="kbd-hint">Enter 继续</span><button class="btn btn-primary" type="button" data-action="learn-next">${label} ${btnIcon}</button></div>`;
     }
     return `<div class="quiz-overlay" role="dialog" aria-modal="true" aria-label="学习模式检查">
@@ -6277,7 +6445,7 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
         ${quizTopHTML(quiz)}
         <div class="quiz-stage">
           <div class="question-card">
-            <div class="question-meta"><span class="pill red">学习模式 · 第 ${q.stage}/3 项 · ${esc(TYPE_LABEL[q.type])}</span>${combo}</div>
+            <div class="question-meta"><span class="pill red">学习模式 · 第 ${q.stage}/3 板块 · ${esc(TYPE_LABEL[q.type])}</span>${combo}</div>
             ${questionPromptHTML(q)}
             <div class="options-grid">${optionButtonsHTML(q)}</div>
             ${feedback}
@@ -6314,11 +6482,11 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
     if (isLearn) {
       const learnedCount = quiz.learnedCount || 0;
       seal = "習";
-      title = learnedCount === total ? "这一组，全部学会。" : "这一组，先学到这里。";
+      title = learnedCount === total ? "这一组，全部通过。" : "这一组，先学到这里。";
       scoreValue = learnedCount;
       thirdLabel = "重试";
       thirdValue = quiz.wrong;
-      note = `每个假名都通过了认识 → 看字选音 → 听音选字 → 听词选义，已进入 5 分钟后的复习队列。`;
+      note = `整组 ${total} 个假名都通过了认识 → 看字选音 → 听音选字 → 听词选义，已全部进入 5 分钟后的复习队列。`;
     }
     return `<div class="quiz-overlay" role="dialog" aria-modal="true" aria-label="练习结果">
       <div class="quiz-shell">
@@ -6326,7 +6494,7 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
         <div class="quiz-stage">
           <div class="result-card">
             <div class="result-seal">${seal}</div>
-            <div class="result-kicker">${isLearn ? "LEARNING COMPLETE" : "SESSION COMPLETE"}</div>
+            <div class="result-kicker">${isLearn ? "GROUP COMPLETE" : "SESSION COMPLETE"}</div>
             <h2 class="result-title">${title}</h2>
             <div class="result-score">${scoreValue}<span> / ${scoreTotal}</span></div>
             <div class="result-stats">
@@ -6404,7 +6572,7 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
         if (event.target === actionEl) closeModal();
         break;
       case "start-daily":
-        if (modeEligible("learn", { script: "all", group: "all" }).length) {
+        if (state.learningBatch || modeEligible("learn", { script: "all", group: "all" }).length) {
           startSession("learn", { script: "all", group: "all", count: 5 });
         } else {
           startSession("smart", { script: "all", group: "all", count: 10 });
@@ -6418,13 +6586,13 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
         break;
       case "start-path": {
         const scope = { script: actionEl.dataset.script, group: actionEl.dataset.group };
-        if (modeEligible("learn", scope).length) startSession("learn", { ...scope, count: 5 });
+        if (state.learningBatch || modeEligible("learn", scope).length) startSession("learn", { ...scope, count: 5 });
         else startSession("smart", { ...scope, count: 10 });
         break;
       }
       case "practice-chart": {
         const scope = { script: ui.chartScript, group: ui.chartGroup };
-        if (modeEligible("learn", scope).length) startSession("learn", { ...scope, count: 5 });
+        if (state.learningBatch || modeEligible("learn", scope).length) startSession("learn", { ...scope, count: 5 });
         else startSession("smart", { ...scope, count: 10 });
         break;
       }
@@ -6460,7 +6628,7 @@ window.KANA_AUDIO = {"kana:a":"data:audio/mpeg;base64,//NkxAAAAANIAAAAAExBTUVVVV
         }
         break;
       case "practice-count":
-        if (["5", "10", "20"].includes(value)) {
+        if (["3", "5", "10", "20"].includes(value)) {
           ui.practice.count = Number(value);
           render();
         }
