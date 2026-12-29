@@ -1,5 +1,5 @@
-/* 假名道场 PWA service worker — cache version be2a7727e6 */
-const CACHE_NAME = 'kana-dojo-be2a7727e6';
+/* 假名道场 PWA service worker — cache version f6789b1214 */
+const CACHE_NAME = 'kana-dojo-f6789b1214';
 const APP_SHELL = [
   './',
   './index.html',
